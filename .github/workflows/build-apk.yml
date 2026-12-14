@@ -1,70 +1,170 @@
-# Builds the APK from a project zip kept in this repository.
-# Run it from the Actions tab: "Build APK" -> "Run workflow".
-name: Build APK
+name: Build ETSS Release APK
 
 on:
   workflow_dispatch:
-    inputs:
-      zip:
-        description: "zip file name in the repository (leave empty for the first zip)"
-        required: false
-        default: ""
+  push:
+    branches: [ main, master ]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      # Finds the Flutter project automatically (works whether pubspec.yaml is at
+      # the repo root or inside src/<name>/ETSS).
+      - name: Locate Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+          PUBSPEC=$(find . -name pubspec.yaml -not -path '*/.*' -not -path '*/build/*' -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+          test -n "$PUBSPEC"
+          APP_DIR=$(cd "$(dirname "$PUBSPEC")" && pwd)
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "Flutter project: $APP_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: subosito/flutter-action@v2
+      # The project's pubspec.lock needs Flutter >= 3.44; the latest stable also
+      # satisfies the Android toolchain used here (AGP 9.3.1 / Gradle 9.5.0 / KGP 2.4.20).
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
 
-      - name: Unpack the project
-        run: |
-          ZIP="${{ github.event.inputs.zip }}"
-          if [ -z "$ZIP" ]; then ZIP=$(ls *.zip | head -n 1); fi
-          echo "Using: $ZIP"
-          unzip -q "$ZIP" -d src
-          APP=$(dirname "$(find src -maxdepth 3 -name pubspec.yaml | head -n 1)")
-          echo "APP_DIR=$GITHUB_WORKSPACE/$APP" >> "$GITHUB_ENV"
+      - name: Flutter version
+        run: flutter --version
 
-      - name: Signing key (made once, then reused so updates install over each other)
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # ---- الحل الجذري لخطأ 429 Too Many Requests ----
+      # Maven Central بيرفض طلبات سيرفرات GitHub لما الزحمة تزيد. الخطوة دي بتخلّي
+      # Gradle يحمّل من نسخة جوجل الرسمية (mirror) قبل Maven Central، وبتزوّد
+      # عدد المحاولات والانتظار بين المحاولات. بتشتغل على كل المشاريع (حتى مشروع
+      # flutter_tools اللي بيتحمّل منه kotlin-dsl).
+      - name: Configure Gradle (mirror + retries)
+        shell: bash
         run: |
-          mkdir -p keys
-          if [ ! -f keys/etss-release.p12 ]; then
-            keytool -genkeypair -storetype PKCS12 -keystore keys/etss-release.p12 \
-              -alias etss-upload -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass etss12345 -keypass etss12345 -dname "CN=ETSS"
-            git config user.name "github-actions"
-            git config user.email "actions@github.com"
-            git add keys/etss-release.p12
-            git commit -m "Add signing key"
-            git push
+          set -euo pipefail
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/00-central-mirror.gradle" <<'GRADLE'
+          def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def addMirror = { RepositoryHandler repos ->
+              repos.maven { repo ->
+                  repo.name = 'CentralMirror'
+                  repo.url = MIRROR
+              }
+          }
+          beforeSettings { s ->
+              addMirror(s.pluginManagement.repositories)
+              addMirror(s.buildscript.repositories)
+          }
+          beforeProject { p ->
+              addMirror(p.buildscript.repositories)
+          }
+          allprojects {
+              addMirror(repositories)
+          }
+          GRADLE
+          # شيل المسافات الزيادة اللي YAML بيضيفها قدام الأسطر
+          sed -i 's/^          //' "$HOME/.gradle/init.d/00-central-mirror.gradle"
+          {
+            echo "systemProp.org.gradle.internal.repository.max.retries=10"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=3000"
+            echo "systemProp.org.gradle.internal.http.connectionTimeout=120000"
+            echo "systemProp.org.gradle.internal.http.socketTimeout=120000"
+          } >> "$HOME/.gradle/gradle.properties"
+          echo "--- init script ---"; cat "$HOME/.gradle/init.d/00-central-mirror.gradle"
+
+      - name: Restore release keystore (optional)
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ETSS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ETSS_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ETSS_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ETSS_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/etss-release.p12
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+              echo "keyAlias=${KEY_ALIAS:-etss-upload}"
+            } > android/app/keystore.properties
+            echo "Release signing restored."
+          else
+            echo "No signing secrets: the APK will be signed with the debug key (installable)."
           fi
-          cp keys/etss-release.p12 "$APP_DIR/android/app/etss-release.p12"
-          printf 'storePassword=etss12345\nkeyPassword=etss12345\nkeyAlias=etss-upload\n' \
-            > "$APP_DIR/android/app/keystore.properties"
-          echo "SHA-1 of the signing key (for Google sign-in):"
-          keytool -list -v -keystore keys/etss-release.p12 -storepass etss12345 | grep -E "SHA1|SHA-1"
 
-      - name: Build
+      - name: Get dependencies
+        shell: bash
         working-directory: ${{ env.APP_DIR }}
         run: |
-          flutter pub get
-          flutter build apk --release
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            flutter pub get && exit 0
+            echo "flutter pub get failed; retry $attempt/3"
+            sleep $((attempt * 10))
+          done
+          exit 1
 
-      - uses: actions/upload-artifact@v4
+      - name: Analyze (informational)
+        working-directory: ${{ env.APP_DIR }}
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Test (informational)
+        working-directory: ${{ env.APP_DIR }}
+        continue-on-error: true
+        run: flutter test
+
+      # لو حصل أي فشل شبكة مؤقت، يعيد البناء لحد 3 مرات (الكاش بيخلي المحاولة التانية أسرع)
+      - name: Build release APK
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            if flutter build apk --release --no-pub --target-platform android-arm,android-arm64; then
+              exit 0
+            fi
+            echo "::warning::Build attempt $attempt failed (likely network). Retrying..."
+            sleep $((attempt * 60))
+          done
+          echo "::error::Build failed after 3 attempts"
+          exit 1
+
+      - name: Validate APK
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
-          name: apk
+          name: etss-release-${{ github.run_number }}
           path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
