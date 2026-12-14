@@ -1,16 +1,247 @@
-# إصلاحات البناء (RED + PURPLE)
+name: Build ETSS Release APK
 
-## 1) `lib/core/widget/sync_success_feedback.dart` (سطر ~88)
-الخطأ: `Method invocation is not a constant expression`
-السبب: `const Row` بداخله `Colors.green.withValues(...)` (استدعاء دالة لا يمكن أن يكون ثابتًا).
-الحل: إزالة `const` من `Row` ووضعها فقط على `SizedBox` و`Text`. لا تغيير في الشكل أو المنطق.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
-## 2) `lib/core/widget/cover_designs.dart` (سطر 718)
-الخطأ: `Expected an identifier, but got '7'` ثم `bool can't be assigned to double?`
-السبب: التعبير `i%4==0?.7:.32` يقرأه Dart على أنه `?.` (استدعاء آمن للـ null) متبوعًا بـ `7`.
-الحل: حساب `bright = i % 4 == 0` مرة واحدة، واستخدام `0.7` و`0.32` بصيغة كاملة. النتيجة البصرية نفسها.
+permissions:
+  contents: read
 
-## فحص التكرار
-- بحث في كل ملفات `lib` (النسختين) عن نمط `?.رقم`: لا يوجد غيره.
-- فحص كل سياقات `const` التي تحتوي على `withValues` / `withOpacity` / `Theme.of` / `MediaQuery` / `context`: لا يوجد غير الحالة المصلحة.
-- فحص الصياغة بمحلل Dart لكل الملفات: لا أخطاء متبقية (ما يظهر عن كلمة `late` كاسم متغير سليم في Dart).
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Finds the Flutter project. Works when pubspec.yaml is at the repo root,
+      # inside a sub-folder, or inside a .zip uploaded to the repo (the zip is
+      # unpacked into _extracted/). If there is no project at all (e.g. a commit
+      # that only deleted a zip) the job ends green and skips the build.
+      - name: Locate Flutter project
+        id: locate
+        shell: bash
+        run: |
+          set -eu
+          find_projects() {
+            find . -name pubspec.yaml \
+              -not -path '*/.*' -not -path '*/build/*' \
+              -not -path '*/node_modules/*' -not -path '*/__MACOSX/*' -print0 |
+            while IFS= read -r -d '' f; do
+              d=$(dirname "$f")
+              if [ -d "$d/android" ] && grep -q '^flutter:' "$f"; then
+                echo "$d"
+              fi
+            done
+          }
+
+          CANDIDATES=$(find_projects || true)
+
+          if [ -z "$CANDIDATES" ]; then
+            echo "No pubspec.yaml in the repo; looking for zip files..."
+            n=0
+            while IFS= read -r -d '' z; do
+              n=$((n+1))
+              echo "Unpacking: $z"
+              mkdir -p "_extracted/$n"
+              unzip -q -o "$z" -d "_extracted/$n" || echo "Could not unzip $z"
+            done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' -not -path './_extracted/*' -print0)
+            CANDIDATES=$(find_projects || true)
+          fi
+
+          if [ -z "$CANDIDATES" ]; then
+            echo "::warning::No Flutter project (pubspec.yaml + android/) found. Skipping build."
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Prefer the project whose path mentions this repo's edition (red/purple).
+          EDITION=$(echo "${GITHUB_REPOSITORY#*/}" | tr 'A-Z' 'a-z' | sed 's/^etss[-_]*//')
+          PICK=""
+          if [ -n "$EDITION" ]; then
+            PICK=$(echo "$CANDIDATES" | grep -i -- "$EDITION" | head -n1 || true)
+          fi
+          [ -z "$PICK" ] && PICK=$(echo "$CANDIDATES" | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
+
+          APP_DIR=$(cd "$PICK" && pwd)
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "Flutter project: $APP_DIR"
+
+      - name: Set up Java 17
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Pinned to the exact version your earlier runs used (3.50.3), so a new
+      # Flutter release can never break the build overnight. To upgrade, change
+      # the number here on purpose.
+      - name: Set up Flutter
+        if: steps.locate.outputs.found == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: "3.50.3"
+          cache: true
+
+      - name: Flutter version
+        if: steps.locate.outputs.found == 'true'
+        run: flutter --version
+
+      # Caches downloaded dependencies between runs, which is what avoids most
+      # "429 Too Many Requests" errors from Maven Central after the first success.
+      - name: Set up Gradle
+        if: steps.locate.outputs.found == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      # Makes Gradle itself retry slow/limited downloads (429 / timeouts) in the
+      # runner's home folder only; no project file is touched.
+      - name: Harden Gradle downloads
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle"
+          {
+            echo "systemProp.org.gradle.internal.http.connectionTimeout=120000"
+            echo "systemProp.org.gradle.internal.http.socketTimeout=120000"
+            echo "systemProp.org.gradle.internal.repository.max.retries=8"
+            echo "systemProp.org.gradle.internal.repository.initial.backoff=2000"
+          } >> "$HOME/.gradle/gradle.properties"
+
+      - name: Restore release keystore (optional)
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 || secrets.ETSS_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD || secrets.ETSS_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || secrets.ETSS_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS || secrets.ETSS_KEY_ALIAS }}
+        run: |
+          set -eu
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/app/etss-release.p12
+            {
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyPassword=$KEY_PASSWORD"
+              echo "keyAlias=${KEY_ALIAS:-etss-upload}"
+            } > android/app/keystore.properties
+            echo "Release signing restored."
+          else
+            echo "No signing secrets: the APK will use the project's fixed stable key (installable)."
+          fi
+
+      - name: Get dependencies
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          for attempt in 1 2 3; do
+            flutter pub get && exit 0
+            echo "flutter pub get failed; retry $attempt/3"
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      # Fast checks (seconds) that stop the job BEFORE the 5-minute Gradle build
+      # when something the build needs is missing.
+      - name: Pre-flight checks
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -eu
+          fail=0
+          for f in android/app/build.gradle.kts android/settings.gradle.kts android/gradle/wrapper/gradle-wrapper.properties android/app/src/main/AndroidManifest.xml; do
+            [ -f "$f" ] || { echo "::error::Missing required file: $f"; fail=1; }
+          done
+          if grep -q 'etss-stable.p12' android/app/build.gradle.kts && [ ! -f android/app/etss-stable.p12 ]; then
+            echo "::error::android/app/etss-stable.p12 is missing (the build signs with it). Upload it with the project."
+            fail=1
+          fi
+          # Every declared asset folder/file must exist.
+          for a in $(grep -E '^\s+- assets/' pubspec.yaml | sed -E 's/^\s+- //'); do
+            [ -e "$a" ] || { echo "::error::pubspec asset missing: $a"; fail=1; }
+          done
+          # Dart gotcha: "cond?.7:.3" is read as a null-aware call, not a ternary.
+          if grep -rnE '\?\.[0-9]' lib --include=*.dart; then
+            echo "::error::Found '?.<digit>' (ternary written without a leading 0). Write 0.7 instead of .7 after '?'."
+            fail=1
+          fi
+          exit $fail
+
+      - name: Analyze (informational)
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.APP_DIR }}
+        continue-on-error: true
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Test (informational)
+        if: steps.locate.outputs.found == 'true'
+        working-directory: ${{ env.APP_DIR }}
+        continue-on-error: true
+        run: flutter test
+
+      # Retries ONLY on network errors (429 / timeouts). A real compile error
+      # fails immediately and shows its message instead of being retried 3 times.
+      - name: Build release APK
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          for attempt in 1 2 3 4; do
+            set +e
+            flutter build apk --release --no-pub --target-platform android-arm,android-arm64 2>&1 | tee build.log
+            code=${PIPESTATUS[0]}
+            set -e
+            [ "$code" -eq 0 ] && exit 0
+            if grep -qiE "429|Too Many Requests|Could not GET|Could not resolve .*(timed out|timeout)|Connection (reset|timed out)|Read timed out|Premature end of Content-Length" build.log; then
+              echo "::warning::Network error on attempt $attempt/4; retrying in $((attempt * 60))s"
+              sleep $((attempt * 60))
+            else
+              echo "::error::Build failed with a non-network error. See the log above."
+              exit "$code"
+            fi
+          done
+          echo "::error::Build failed after 4 network retries."
+          exit 1
+
+      - name: Validate APK
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -eu
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
+
+      - name: Show signing SHA-1 of the built APK
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          set -eu
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          {
+            echo "### Signing fingerprint (register this once in Google Cloud)"
+            keytool -printcert -jarfile "$APK" | grep -E "SHA1|SHA256" | sed 's/^ *//'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        if: steps.locate.outputs.found == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: etss-release-${{ github.run_number }}
+          path: ${{ env.APP_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
