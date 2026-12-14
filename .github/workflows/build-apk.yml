@@ -84,23 +84,27 @@ jobs:
           set -euo pipefail
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/00-central-mirror.gradle" <<'GRADLE'
+          // Rewrite the URL of existing Maven Central repos to Google's mirror (adds no new repos)
           def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
-          def addMirror = { RepositoryHandler repos ->
-              repos.maven { repo ->
-                  repo.name = 'CentralMirror'
-                  repo.url = MIRROR
-              }
+          def fix = { repos ->
+              try {
+                  repos.all { repo ->
+                      if (repo instanceof MavenArtifactRepository) {
+                          def u = repo.url.toString()
+                          if (u.startsWith('https://repo.maven.apache.org/maven2') || u.startsWith('https://repo1.maven.org/maven2')) {
+                              try { repo.url = MIRROR } catch (Throwable t) { println "mirror skipped: ${t.message}" }
+                          }
+                      }
+                  }
+              } catch (Throwable t) { println "mirror hook skipped: ${t.message}" }
           }
-          beforeSettings { s ->
-              addMirror(s.pluginManagement.repositories)
-              addMirror(s.buildscript.repositories)
+          beforeSettings { st ->
+              fix(st.pluginManagement.repositories)
+              fix(st.buildscript.repositories)
+              try { fix(st.dependencyResolutionManagement.repositories) } catch (Throwable t) { }
           }
-          beforeProject { p ->
-              addMirror(p.buildscript.repositories)
-          }
-          allprojects {
-              addMirror(repositories)
-          }
+          beforeProject { p -> fix(p.buildscript.repositories) }
+          allprojects { fix(repositories) }
           GRADLE
           # شيل المسافات الزيادة اللي YAML بيضيفها قدام الأسطر
           sed -i 's/^          //' "$HOME/.gradle/init.d/00-central-mirror.gradle"
@@ -163,6 +167,10 @@ jobs:
         run: |
           set -uo pipefail
           for attempt in 1 2 3; do
+            if [ "$attempt" -eq 3 ]; then
+              echo "::warning::Last attempt: disabling the mirror and using the default repositories"
+              rm -f "$HOME/.gradle/init.d/00-central-mirror.gradle"
+            fi
             if flutter build apk --release --no-pub --target-platform android-arm,android-arm64; then
               exit 0
             fi
