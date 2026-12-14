@@ -25,10 +25,18 @@ jobs:
       - name: Locate Flutter project
         shell: bash
         run: |
-          set -euo pipefail
-          PUBSPEC=$(find . -name pubspec.yaml -not -path '*/.*' -not -path '*/build/*' -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -n1 | cut -d' ' -f2-)
-          test -n "$PUBSPEC"
-          APP_DIR=$(cd "$(dirname "$PUBSPEC")" && pwd)
+          set -eu
+          echo "Repo contents:"; ls -la
+          APP_DIR=""
+          while IFS= read -r f; do
+            d=$(cd "$(dirname "$f")" && pwd)
+            if [ -d "$d/android" ] && grep -q "^flutter:" "$f"; then APP_DIR="$d"; break; fi
+          done < <(find . -name pubspec.yaml -not -path '*/build/*' -not -path '*/node_modules/*' -not -path './.git/*' -printf '%d %p\n' | sort -n | cut -d' ' -f2-)
+          if [ -z "$APP_DIR" ]; then
+            echo "::error::No Flutter project (pubspec.yaml + android/) found. Files in repo:"
+            find . -maxdepth 4 -not -path './.git/*' | head -80
+            exit 1
+          fi
           echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
           echo "Flutter project: $APP_DIR"
 
