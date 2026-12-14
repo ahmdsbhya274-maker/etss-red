@@ -151,6 +151,66 @@ jobs:
           done
           exit 1
 
+      # ROOT-CAUSE FIX for "CheckAarMetadata ... :file_picker is currently compiled
+      # against android-34". Flutter plugins carry their own compileSdk, and some
+      # (file_picker, ...) are older than what androidx.core 1.15 and
+      # flutter_plugin_android_lifecycle require (35/36). This raises every
+      # plugin's compileSdk to at least 36 (the app itself already uses 36),
+      # right after the packages are downloaded and before Gradle runs.
+      # It only ever raises a number, never lowers it, and is safe to repeat.
+      - name: Align plugins to compileSdk 36
+        if: steps.locate.outputs.found == 'true'
+        shell: bash
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          from urllib.parse import urlparse, unquote
+
+          TARGET = 36
+          cfg_path = os.path.join('.dart_tool', 'package_config.json')
+          cfg = json.load(open(cfg_path, encoding='utf-8'))
+          base = os.path.dirname(os.path.abspath(cfg_path))
+
+          # compileSdk 34 | compileSdk = 34 | compileSdkVersion 34 | compileSdkVersion(34)
+          # compileSdkVersion "android-34" | compileSdkVersion = 'android-34'
+          pat = re.compile(r"(compileSdk(?:Version)?[ \t]*(?:=[ \t]*|\([ \t]*|[ \t]+))([\"']?)(android-)?(\d+)([\"']?)")
+
+          def bump(m):
+              n = int(m.group(4))
+              if n >= TARGET:
+                  return m.group(0)
+              return m.group(1) + m.group(2) + (m.group(3) or '') + str(TARGET) + m.group(5)
+
+          patched, report, bad = 0, [], []
+          for pkg in cfg['packages']:
+              uri = pkg['rootUri']
+              if uri.startswith('file:'):
+                  root = unquote(urlparse(uri).path)
+              else:
+                  root = os.path.normpath(os.path.join(base, uri))
+              for name in ('build.gradle', 'build.gradle.kts'):
+                  g = os.path.join(root, 'android', name)
+                  if not os.path.isfile(g):
+                      continue
+                  src = open(g, encoding='utf-8', errors='surrogateescape').read()
+                  new = pat.sub(bump, src)
+                  if new != src:
+                      open(g, 'w', encoding='utf-8', errors='surrogateescape').write(new)
+                      patched += 1
+                      report.append('patched  %s/%s' % (pkg['name'], name))
+                  vals = sorted({int(m.group(4)) for m in pat.finditer(new)})
+                  report.append('checked  %s/%s: compileSdk %s' % (pkg['name'], name, vals or 'inherited from Flutter'))
+                  if any(v < 35 for v in vals):
+                      bad.append(pkg['name'])
+
+          print('\n'.join(report))
+          print('Plugins patched: %d' % patched)
+          if bad:
+              print('::error::compileSdk still below 35 in: ' + ', '.join(sorted(set(bad))))
+              sys.exit(1)
+          PY
+
       # Fast checks (seconds) that stop the job BEFORE the 5-minute Gradle build
       # when something the build needs is missing.
       - name: Pre-flight checks
